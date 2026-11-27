@@ -96,6 +96,7 @@ const leaderboardPlayerId = getLeaderboardPlayerId();
 
 // Данные и функции общего рейтинга (автономная версия без Telegram).
 let globalLeaderboard = [];
+let combinedLeaderboardCache = null;
 let leaderboardLoading = false;
 let leaderboardError = '';
 
@@ -103,13 +104,29 @@ async function refreshGlobalLeaderboard(){
   leaderboardLoading = true;
   leaderboardError = '';
   try {
-    const response = await fetch(LEADERBOARD_API + '/api/leaderboard?limit=100', {
-      method: 'GET',
-      headers: { 'Accept': 'application/json' }
-    });
-    if (!response.ok) throw new Error('HTTP ' + response.status);
-    const data = await response.json();
-    globalLeaderboard = Array.isArray(data.players) ? data.players : [];
+    // Backend pagination avoids a hard 100-player ceiling and keeps each response small.
+    const pageSize = 500;
+    const allPlayers = [];
+    let offset = 0;
+    let expectedTotal = null;
+    while (true) {
+      const url = LEADERBOARD_API + '/api/leaderboard?limit=' + pageSize + '&offset=' + offset;
+      const response = await fetch(url, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: { 'Accept': 'application/json' }
+      });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const data = await response.json();
+      const page = Array.isArray(data.players) ? data.players : [];
+      allPlayers.push(...page);
+      if (Number.isFinite(Number(data.total))) expectedTotal = Number(data.total);
+      offset += page.length;
+      if (!page.length || data.has_more === false || page.length < pageSize ||
+          (expectedTotal !== null && offset >= expectedTotal)) break;
+    }
+    globalLeaderboard = allPlayers;
+    combinedLeaderboardCache = null;
     leaderboardScroll = 0;
   } catch (err) {
     console.error('Не удалось загрузить общий рейтинг:', err);
@@ -120,6 +137,7 @@ async function refreshGlobalLeaderboard(){
 }
 
 function getCombinedLeaderboard(){
+  if (combinedLeaderboardCache) return combinedLeaderboardCache;
   const entries = new Map();
   const addEntry = (item, isLocal = false) => {
     if (!item || typeof item !== 'object') return;
@@ -134,7 +152,8 @@ function getCombinedLeaderboard(){
   };
   (Array.isArray(globalLeaderboard) ? globalLeaderboard : []).forEach(item => addEntry(item, false));
   (Array.isArray(save.localLeaderboard) ? save.localLeaderboard : []).forEach(item => addEntry(item, true));
-  return Array.from(entries.values()).sort((a,b) => b.best_score-a.best_score).slice(0,100);
+  combinedLeaderboardCache = Array.from(entries.values()).sort((a,b) => b.best_score-a.best_score);
+  return combinedLeaderboardCache;
 }
 
 async function submitGlobalScore(value){
@@ -167,7 +186,7 @@ const cvs = document.getElementById('game');
 const ctx = cvs.getContext('2d');
 const onlineCounter = document.getElementById('online-counter');
 
-// Счётчик активных игроков: сервер обновляет присутствие этой вкладки.
+// Счётчик активных игроков: heartbeat только для видимой вкладки.
 function createPresenceId() {
   if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
@@ -187,26 +206,35 @@ try {
 }
 
 async function refreshOnlineCount() {
+  if (document.visibilityState === 'hidden') return;
   try {
     const response = await fetch(LEADERBOARD_API + '/api/presence', {
       method: 'POST',
+      cache: 'no-store',
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
       body: JSON.stringify({ sessionId: presenceSessionId })
     });
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const data = await response.json();
-    if (onlineCounter && Number.isFinite(Number(data.online))) {
-      onlineCounter.innerHTML = '<span class="online-dot"></span>ОНЛАЙН: ' +
-        Math.max(0, Math.floor(Number(data.online)));
+    const count = Number(data.online);
+    if (!data.ok || !Number.isFinite(count)) throw new Error('Invalid presence response');
+    if (onlineCounter) {
+      onlineCounter.innerHTML = '<span class="online-dot"></span>ОНЛАЙН: ' + Math.max(0, Math.floor(count));
+      onlineCounter.dataset.status = 'ok';
     }
   } catch (err) {
     console.warn('Не удалось обновить счётчик игроков онлайн:', err);
+    if (onlineCounter && onlineCounter.dataset.status !== 'ok') {
+      onlineCounter.innerHTML = '<span class="online-dot"></span>ОНЛАЙН: —';
+    }
   }
 }
 refreshOnlineCount();
-setInterval(refreshOnlineCount, 15000);
+setInterval(refreshOnlineCount, 20000);
 window.addEventListener('pageshow', refreshOnlineCount);
-
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshOnlineCount();
+});
 
 /* ============ Константы ============ */
 let W=0, H=0, S=1;
@@ -1291,7 +1319,7 @@ cvs.addEventListener('pointermove', e => {
   const y = e.clientY - r.top;
   const listH = Math.max(80*S, H - 28*S - (90*S + 42*S));
   const rowH = 34*S;
-  const count = Array.isArray(globalLeaderboard) ? globalLeaderboard.length : 0;
+  const count = getCombinedLeaderboard().length;
   const maxScroll = Math.max(0, 34*S + count*rowH - listH);
   leaderboardScroll = Math.max(0, Math.min(maxScroll, leaderboardDrag.startScroll + (leaderboardDrag.startY-y)));
 });
@@ -1330,7 +1358,7 @@ cvs.addEventListener('wheel', e => {
   const lx=12*S, lw=(W-24*S-10*S)/2, ly=132*S, lh=Math.max(80*S,H-28*S-ly);
   if (x>=lx && x<=lx+lw && y>=ly && y<=ly+lh) {
     e.preventDefault();
-    const count=Array.isArray(globalLeaderboard)?globalLeaderboard.length:0;
+    const count=getCombinedLeaderboard().length;
     const maxScroll=Math.max(0,34*S + count*34*S-lh);
     leaderboardScroll=Math.max(0,Math.min(maxScroll,leaderboardScroll+e.deltaY));
   }
@@ -1480,6 +1508,7 @@ function finishGame(win){
   }
   save.localLeaderboard.sort((a,b) => (Number(b.score)||0) - (Number(a.score)||0));
   save.localLeaderboard = save.localLeaderboard.slice(0, 100);
+  combinedLeaderboardCache = null;
   persist();
   // Отправляем лучший результат игрока в общий рейтинг по ID установки.
   submitGlobalScore(score);

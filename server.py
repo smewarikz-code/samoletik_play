@@ -1,6 +1,7 @@
 import os
 import uuid
 import hmac
+from urllib.parse import urlsplit
 
 import psycopg
 from flask import Flask, jsonify, request, send_from_directory
@@ -18,9 +19,31 @@ def game_home():
 def game_static_files(filename):
     # API routes below remain handled by their explicit routes.
     return send_from_directory(app.root_path, filename)
-allowed_origin = os.environ.get("GAME_ORIGIN", "*")
-CORS(app, resources={r"/api/*": {"origins": allowed_origin}},
-     methods=["GET", "POST", "OPTIONS"], allow_headers=["Content-Type"])
+def cors_origins():
+    """Accept either a bare origin or a full game URL in GAME_ORIGIN."""
+    configured = os.environ.get("GAME_ORIGIN", "*").strip()
+    if not configured or configured == "*":
+        return "*"
+    origins = []
+    for item in configured.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if item.startswith(("http://", "https://")):
+            parsed = urlsplit(item)
+            item = f"{parsed.scheme}://{parsed.netloc}"
+        origins.append(item)
+    return origins or "*"
+
+CORS(app, resources={r"/api/*": {"origins": cors_origins()}},
+     methods=["GET", "POST", "OPTIONS"], allow_headers=["Content-Type", "Accept"])
+
+@app.after_request
+def disable_api_caching(response):
+    if request.path.startswith("/api/") or request.path == "/health":
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 MAX_SCORE = 10_000_000
 def database_url():
@@ -54,25 +77,30 @@ def ensure_schema(conn):
             applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
     """)
-    migration = conn.execute("""
-        INSERT INTO app_migrations (name)
-        VALUES ('remove_messenger_accounts_v1')
-        ON CONFLICT DO NOTHING
-        RETURNING name
+    # A previous version attempted to migrate and DROP legacy tables on first request.
+    # Do not delete any legacy tables here: an absent legacy table must not break every API
+    # request, and existing score/payment data must remain untouched.
+    migration_done = conn.execute("""
+        SELECT 1 FROM app_migrations WHERE name = 'copy_legacy_players_v2'
     """).fetchone()
-    if migration:
-        # Preserve existing all-time scores once, then remove old account/payment tables.
+    if not migration_done:
+        legacy_exists = conn.execute("""
+            SELECT to_regclass('public.players') IS NOT NULL AS present
+        """).fetchone()["present"]
+        if legacy_exists:
+            conn.execute("""
+                INSERT INTO ru_players (player_id, display_name, best_score)
+                SELECT md5('legacy-player:' || telegram_id::text)::uuid,
+                       COALESCE(NULLIF(display_name, ''), 'Игрок'), best_score
+                FROM players
+                WHERE best_score > 0
+                ON CONFLICT (player_id) DO UPDATE SET
+                    best_score = GREATEST(ru_players.best_score, EXCLUDED.best_score)
+            """)
         conn.execute("""
-            INSERT INTO ru_players (player_id, display_name, best_score)
-            SELECT md5('legacy-player:' || telegram_id::text)::uuid,
-                   display_name, best_score
-            FROM players
-            WHERE best_score > 0
-            ON CONFLICT (player_id) DO UPDATE SET
-                best_score = GREATEST(ru_players.best_score, EXCLUDED.best_score)
+            INSERT INTO app_migrations (name)
+            VALUES ('copy_legacy_players_v2') ON CONFLICT DO NOTHING
         """)
-        conn.execute("DROP TABLE IF EXISTS star_payments, star_invoices, star_recoveries")
-        conn.execute("DROP TABLE IF EXISTS players")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS online_sessions (
             session_id UUID PRIMARY KEY,
@@ -138,18 +166,31 @@ def health():
 
 @app.get("/api/leaderboard")
 def leaderboard():
+    """Return a stable page of the global ranking, plus total count for pagination."""
     try:
-        limit = request.args.get("limit", default=100, type=int)
-        limit = max(1, min(limit or 100, 100))
+        limit = request.args.get("limit", default=250, type=int)
+        offset = request.args.get("offset", default=0, type=int)
+        limit = max(1, min(limit or 250, 500))
+        offset = max(0, min(offset or 0, 1_000_000))
         with get_connection() as conn:
             ensure_schema(conn)
+            total_row = conn.execute("""
+                SELECT COUNT(*) AS total FROM ru_players WHERE best_score > 0
+            """).fetchone()
             rows = conn.execute("""
                 SELECT player_id, display_name, best_score
                 FROM ru_players WHERE best_score > 0
-                ORDER BY best_score DESC
-                LIMIT %s
-            """, (limit,)).fetchall()
-        return jsonify({"players": rows})
+                ORDER BY best_score DESC, created_at ASC, player_id ASC
+                LIMIT %s OFFSET %s
+            """, (limit, offset)).fetchall()
+        total = int(total_row["total"]) if total_row else 0
+        return jsonify({
+            "players": rows,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(rows) < total
+        })
     except Exception:
         app.logger.exception("Could not load leaderboard")
         return jsonify({"error": "leaderboard_unavailable"}), 503
