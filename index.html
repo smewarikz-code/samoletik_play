@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-<link rel="manifest" href="/manifest.json">
+<link rel="manifest" href="manifest.json">
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Самолётик: Эра приключений</title>
@@ -412,6 +412,15 @@ if (shouldAskInitialPlayerName) showInitialPlayerNameDialog();
 
 /* ============ Масштаб и ресайз ============ */
 let bgCache = {}, pipePatterns = {}, planeCache = {}, cloudSpr = null;
+// Более щадящий профиль для бюджетных Android: меньше пикселей и фоновых частиц,
+// но без отключения игровых эффектов и без изменения физики полёта.
+const DEVICE_MEMORY_GB = Number(navigator.deviceMemory) || 4;
+const CPU_THREADS = Number(navigator.hardwareConcurrency) || 4;
+const LOW_END_DEVICE = DEVICE_MEMORY_GB <= 4 || CPU_THREADS <= 4;
+const MAX_RENDER_DPR = LOW_END_DEVICE ? 1.25 : 1.5;
+const MAX_FX_PARTICLES = LOW_END_DEVICE ? 90 : 140;
+const WEATHER_PARTICLE_COUNT = LOW_END_DEVICE ? 42 : 60;
+const AMBIENT_DETAIL = LOW_END_DEVICE ? 0.78 : 1;
 const planeImages = {};
 for (const id of ['classic','gold','diamond','cosmic','emerald','storm','phoenix']) {
   const img = new Image(); img.src = 'planes/' + id + '.png';
@@ -425,12 +434,12 @@ function resize(){
   const rect = cvs.getBoundingClientRect();
   W = Math.max(1, rect.width || window.innerWidth || 1);
   H = Math.max(1, rect.height || cssHeight);
-  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const dpr = Math.min(window.devicePixelRatio || 1, MAX_RENDER_DPR);
   cvs.width = Math.max(2, Math.round(W*dpr));
   cvs.height = Math.max(2, Math.round(H*dpr));
   ctx.setTransform(dpr,0,0,dpr,0,0);
   ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  ctx.imageSmoothingQuality = LOW_END_DEVICE ? 'medium' : 'high';
   // Базовый масштаб сохраняет пропорции интерфейса на телефонах, планшетах и ПК.
   S = Math.max(.38, Math.min(H/700, W/450, 1.15));
   GRAV = .5*S; FLAPV = -8.6*S; SPEEDV = 2.1*S;
@@ -996,7 +1005,7 @@ function haptic(type){
 function initWx(){
   wx = [];
   const type = THEMES[themeIdx].wx;
-  const cap = 60;
+  const cap = WEATHER_PARTICLE_COUNT;
   if (type === 'stars'){
     for (let i=0;i<cap;i++) wx.push({type, x:Math.random()*W, y:Math.random()*H*.75, ph:Math.random()*6, r:(1+Math.random()*1.6)*S});
   } else {
@@ -1055,7 +1064,7 @@ function drawWx(){
 }
 
 /* ============ Эффекты ( след / взрыв / щит ) ============ */
-function pushFx(p){ if (fx.length < 140) fx.push(p); }
+function pushFx(p){ if (fx.length < MAX_FX_PARTICLES) fx.push(p); }
 function spawnTrail(){
   const sk = SKINS[save.skin];
   const p = { x: plane.x - 14*S, y: plane.y + 5*S, vx: -1.2*S - Math.random()*.6*S, vy: (Math.random()-.5)*.7*S, life: 26, max: 26 };
@@ -1564,7 +1573,7 @@ function step(k){
   else { die(); return; }
 }
 
-  if (Math.floor(t) % 2 === 0) spawnTrail();
+  if (Math.floor(t) % (LOW_END_DEVICE ? 3 : 2) === 0) spawnTrail();
 
   const speed = levelSpeed(curLevel) * (slowT>0 ? 0.62 : 1);
   spawnTimer += speed*k;
@@ -1821,7 +1830,7 @@ function weatherForLevel(level, scene){
 
 function drawWeather(type){
   if(type==='clear'||type==='dry') return;
-  const count = Math.max(24,Math.floor(W/(type==='snow'||type==='blizzard'?13:9)));
+  const count = Math.max(LOW_END_DEVICE ? 18 : 24, Math.floor(W/(type==='snow'||type==='blizzard' ? (LOW_END_DEVICE ? 16 : 13) : (LOW_END_DEVICE ? 11 : 9))));
   ctx.save();
   if(type==='rain'||type==='storm'||type==='blizzard'||type==='sandstorm'){
     ctx.lineWidth=Math.max(1,1.5*S);
@@ -1890,7 +1899,7 @@ function drawAmbientEffects(){
 
   // Плывущие воздушные облачка и лёгкая дымка на всех открытых локациях.
   if (scene !== 'Космос' && scene !== 'Неон' && scene !== 'Ночь'){
-    for(let i=0;i<4;i++){
+    for(let i=0;i<Math.max(2,Math.round(4*AMBIENT_DETAIL));i++){
       const x = ((i*W*.34 + t*(.22+i*.035)*S) % (W+100*S)) - 50*S;
       const y = H*(.17+i*.105) + Math.sin(phase+i*1.7)*5*S;
       const r = (18+i*4)*S;
@@ -1911,7 +1920,7 @@ function drawAmbientEffects(){
     glow.addColorStop(0,'rgba(255,120,35,'+(.22+.16*pulse)+')');
     glow.addColorStop(1,'rgba(255,50,15,0)');
     ctx.fillStyle=glow; ctx.fillRect(x-r*2.5,y-r*2.5,r*5,r*5);
-    for(let i=0;i<9;i++){
+    for(let i=0;i<Math.max(6,Math.round(9*AMBIENT_DETAIL));i++){
       const xx=((i*97*S+t*(.4+i*.06)*S)%(W+20*S));
       const yy=H*(.22+(i%4)*.1)-((t*(.55+i*.04)*S)%(H*.24));
       const a=.25+.5*Math.abs(Math.sin(phase+i));
@@ -1923,7 +1932,7 @@ function drawAmbientEffects(){
 
   // Мягкое сияние льда и кристаллов.
   if(scene === 'Льды'){
-    for(let i=0;i<10;i++){
+    for(let i=0;i<Math.max(7,Math.round(10*AMBIENT_DETAIL));i++){
       const x=(i*W/9 + Math.sin(phase+i)*10*S);
       const y=H*(.22+(i%4)*.13);
       const a=.12+.2*(.5+.5*Math.sin(phase*1.7+i));
@@ -1941,7 +1950,7 @@ function drawAmbientEffects(){
     const neb=ctx.createRadialGradient(x,y,2,x,y,r);
     neb.addColorStop(0,color); neb.addColorStop(1,'rgba(0,0,0,0)');
     ctx.fillStyle=neb; ctx.fillRect(x-r,y-r,r*2,r*2);
-    for(let i=0;i<12;i++){
+    for(let i=0;i<Math.max(8,Math.round(12*AMBIENT_DETAIL));i++){
       const xx=(i*W/11 + Math.sin(phase+i*2)*5*S);
       const yy=H*(.12+(i%5)*.105);
       const a=.25+.55*(.5+.5*Math.sin(phase*2+i));
@@ -1953,7 +1962,7 @@ function drawAmbientEffects(){
 
   // Золотистые пылинки в пустыне и осенние солнечные блики.
   if(scene === 'Пустыня' || scene === 'Осень' || scene === 'Лес'){
-    for(let i=0;i<14;i++){
+    for(let i=0;i<Math.max(10,Math.round(14*AMBIENT_DETAIL));i++){
       const x=(i*W/13 + Math.sin(phase*.8+i)*8*S);
       const y=((i*53*S+t*(.18+i%3*.04)*S)%(H*.72));
       ctx.globalAlpha=.12+.22*(.5+.5*Math.sin(phase+i));
@@ -2973,8 +2982,13 @@ function drawWin(){
 }
 
 /* ============ Кадр ============ */
+let lastOnlineCounterVisible = null;
 function render(){
-  if (onlineCounter) onlineCounter.style.display = state === 'menu' ? 'block' : 'none';
+  const showOnlineCounter = state === 'menu';
+  if (onlineCounter && showOnlineCounter !== lastOnlineCounterVisible) {
+    onlineCounter.style.display = showOnlineCounter ? 'block' : 'none';
+    lastOnlineCounterVisible = showOnlineCounter;
+  }
   uiButtons = [];
   ctx.save();
   if (shakeT > 0) ctx.translate((Math.random()-.5)*8*S, (Math.random()-.5)*8*S);
@@ -3065,7 +3079,7 @@ preloadGameAssets();
 <script>
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/pwabuilder-sw.js").catch((error) => {
+    navigator.serviceWorker.register("pwabuilder-sw.js").catch((error) => {
       console.error("Не удалось зарегистрировать Service Worker:", error);
     });
   });
